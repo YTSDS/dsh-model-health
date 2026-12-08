@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Model Health",
+    "description": "Probe every configured model, write the verdict and latency back into the model name, and color the status text in the UI (model label, status bar, and report page)."
+  }
+}
