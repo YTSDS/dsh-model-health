@@ -10,6 +10,41 @@
 4. 提供报告页与即时刷新接口；
 5. **Client 半边（client.js）**：接管输入框里的模型名标签，把状态文字染成对应颜色；并在输入框上方挂一条「模型状态」条，展开可看全部模型的彩色状态与延迟，可一键重测。没探到结果的模型也会显示灰色「未检测」，不会留空。
 
+## 安装
+
+### 推荐：在客户端里直接输入仓库地址
+
+打开客户端侧栏的 **插件** → **添加插件**，在输入框里填：
+
+```
+github:YTSDS/dsh-model-health
+```
+
+（完整地址 `https://github.com/YTSDS/dsh-model-health` 等价），回车安装；装完点 **立即启用**，再重启客户端。
+
+它是以 DSH 组合包（bundle）的形式装的：安装器把依赖写进 `profiles/<profile>/package.json`，把包名追加到 `dsh.profile.bundles`，插件行由仓库自带的 `cordis.patch.yml` 注入 —— **不需要**再手写 `insert`，也不要和手动装法混用。
+
+- 客户端在下载前会用 `git ls-remote` 预检 GitHub 仓库；本机没装 git 时这一步会被跳过，不算失败。真正的下载走 codeload 压缩包，不依赖 git。
+- 网络连不上 GitHub 时，改用压缩包地址兜底：
+
+```
+https://codeload.github.com/YTSDS/dsh-model-health/tar.gz/refs/heads/main
+```
+
+- 也可以下载仓库 zip 解压后，用本地绝对路径安装（同样走 bundle，不需要手改配置）。
+
+### 备选：手动 junction / 拷贝
+
+手动装法只用于开发调试：把仓库目录做成 junction 或直接拷到 `<dsh-home>/profiles/<profile>/node_modules/dsh-model-health`，**再手动**在 `cordis.patch.yml` 末尾加一条：
+
+```yaml
+- insert:
+    - id: model-health
+      name: dsh-model-health
+```
+
+用上面的仓库安装方式时不要再加这条，否则同一个 id 会被注册两次。
+
 ## 状态与配色
 
 模型名里只写文字（不带圆点/表情），报告页里用文字颜色区分：
@@ -51,22 +86,6 @@
 - `MODEL_HEALTH_INTERVAL_MIN=30` 开启定时复检（默认关闭，因为每次写回都会触发一次配置热加载）。
 - `MODEL_HEALTH_ADAPTER_TIMEOUT_MS=20000` 账号池单模型探测超时。
 - `MODEL_HEALTH_ADAPTER_MAX=80` 账号池模型单轮最多探多少个。
-
-## 安装方式
-
-### 方式一：junction（本仓库作者用法）
-
-在目标 `profiles/<profile>/node_modules` 下建指向本目录的 Junction，再在 `cordis.patch.yml` 末尾加一条 `insert` 行：
-
-```yaml
-- insert:
-    - id: model-health
-      name: dsh-model-health
-```
-
-### 方式二：直接拷贝（分发给别人用这个）
-
-把本仓库整个目录拷到 `<dsh-home>/profiles/<profile>/node_modules/dsh-model-health`，同样加上面那条 `insert` 声明，重启客户端即可；改 JS 后需要重启客户端才会加载新模块代。
 
 ## 已知边界
 
