@@ -1,0 +1,4 @@
+# 模型体检：探测每个已接入模型是否可正常响应，把状态文字（含首字延迟）写回模型名
+- insert:
+    - id: model-health
+      name: dsh-model-health
