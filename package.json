@@ -1,10 +1,26 @@
 {
   "name": "dsh-model-health",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": false,
   "type": "module",
   "description": "探测已接入的每个模型是否可正常响应，把状态文字与首字延迟写回模型名，并在界面里用文字颜色区分（模型名标签 + 状态条 + 彩色报告页）",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "model-health",
+    "health-check"
+  ],
+  "author": "YTSDS",
   "license": "MIT",
+  "homepage": "https://github.com/YTSDS/dsh-model-health#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YTSDS/dsh-model-health.git"
+  },
+  "bugs": {
+    "url": "https://github.com/YTSDS/dsh-model-health/issues"
+  },
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
@@ -20,6 +36,9 @@
     "icon.svg"
   ],
   "dsh": {
+    "engines": {
+      "dsh": ">=0.2.0-rc.1 || >=0.2.1-rc.1"
+    },
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
