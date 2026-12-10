@@ -38,7 +38,7 @@ function dshHome() {
   return env || path.join(os.homedir(), '.dsh')
 }
 
-/** 读 $DSH_HOME/cache/model-health/last.json 里的上一次快照；没有就返回 null。 */
+/** 读极小的 JSON 请求体（上限 4KB），用于上限写入接口。 */
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     let size = 0
@@ -52,6 +52,7 @@ function readJsonBody(req) {
     req.on('error', reject)
   })
 }
+/** 读 $DSH_HOME/cache/model-health/last.json 里的上一次快照；没有就返回 null。 */
 function readCachedSnapshot() {
   try {
     return JSON.parse(fs.readFileSync(path.join(dshHome(), 'cache', 'model-health', 'last.json'), 'utf8'))
@@ -456,9 +457,7 @@ function writeLimits(home, body) {
     try { text = fs.readFileSync(target.file, 'utf8') } catch { continue }
     const lines = text.split('\n')
     let touched = 0
-    const found = scanLimits(text).filter((m) => m.model === model)
-    try { fs.appendFileSync(path.join(home, 'cache', 'limits.log'), JSON.stringify({ file: target.file, model, home, found: found.map((m) => ({ model: m.model, cw: m.contextWindow, cwLine: m.cwLine, mt: m.maxTokens, mtLine: m.mtLine })) }) + '\n') } catch { /* 日志失败不影响写入 */ }
-    for (const item of found) {
+    for (const item of scanLimits(text).filter((m) => m.model === model)) {
       if (item.cwLine >= 0 && cw && item.contextWindow !== cw) {
         lines[item.cwLine] = lines[item.cwLine].replace(/contextWindow:\s*\d+/, 'contextWindow: ' + cw)
         touched += 1
@@ -756,7 +755,7 @@ export function apply(ctx) {
           return
         }
         const items = readLimits(dshHome())
-        const body = Buffer.from(JSON.stringify({ items, home: dshHome() }), 'utf8')
+        const body = Buffer.from(JSON.stringify({ items }), 'utf8')
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'content-length': String(body.length) })
         res.end(body)
       }
