@@ -33,6 +33,7 @@ window.__ModuleLoader__.load({
 
     const STATE_URL = '/api/dsh-model-health/state'
     const REFRESH_URL = '/api/dsh-model-health/refresh'
+    const LIMITS_URL = '/api/dsh-model-health/limits'
     const POLL_MS = 20000
 
     const COLORS = {
@@ -42,6 +43,17 @@ window.__ModuleLoader__.load({
       grey: '#8b94a3',
       red: '#ff6b6b',
       dark: '#c8402f',
+    }
+
+    // 上限编辑器里的小按钮样式
+    const btnStyle = {
+      background: 'transparent',
+      border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.35))',
+      borderRadius: '999px',
+      padding: '1px 8px',
+      fontSize: '12px',
+      cursor: 'pointer',
+      color: 'var(--dsw-alias-label-secondary, #9aa4b2)',
     }
 
     // 模型名尾部的状态文字（host 写回的名字格式：“MiMo V2.6 Flash 正常 0.6s”）
@@ -188,12 +200,13 @@ window.__ModuleLoader__.load({
       return Array.from(groups.entries())
     }
 
-    function chip(item) {
+    function chip(item, onPick) {
       const label = String(item.name || item.model || '')
       const badgeText = String(item.badge || item.status || '未检测')
       return h('span', {
         key: String(item.provider) + '|' + String(item.model),
-        title: label + (item.httpStatus ? ' · HTTP ' + item.httpStatus : '') + (item.detail ? ' · ' + item.detail : ''),
+        title: label + (item.httpStatus ? ' · HTTP ' + item.httpStatus : '') + (item.detail ? ' · ' + item.detail : '') + '（点击设置上下文/输出上限）',
+        onClick: onPick ? () => onPick(item) : undefined,
         style: {
           display: 'inline-flex',
           alignItems: 'baseline',
@@ -204,6 +217,7 @@ window.__ModuleLoader__.load({
           fontSize: '12px',
           lineHeight: '18px',
           maxWidth: '100%',
+          cursor: onPick ? 'pointer' : 'default',
         },
       },
         h('span', { style: { color: 'var(--dsw-alias-label-secondary, #9aa4b2)', overflow: 'hidden', textOverflow: 'ellipsis' } }, label),
@@ -239,10 +253,125 @@ window.__ModuleLoader__.load({
       return out
     }
 
+    function fmtSize(value) {
+      const v = Number(value) || 0
+      if (v >= 1048576 && v % 1048576 === 0) return String(v / 1048576) + 'M'
+      if (v >= 1024 && v % 1024 === 0) return String(v / 1024) + 'K'
+      return String(v)
+    }
+
+    // 点模型标签后出现的小面板：拖动条改 contextWindow / maxTokens，写回 cordis.patch.yml
+    function LimitEditor(props) {
+      const item = props.item
+      const onClose = props.onClose
+      const [value, setValue] = React.useState(null)
+      const [state, setState] = React.useState('loading')
+      const [message, setMessage] = React.useState('')
+
+      React.useEffect(() => {
+        let alive = true
+        fetch(LIMITS_URL + '?t=' + Date.now(), { cache: 'no-store' })
+          .then((res) => res.json())
+          .then((data) => {
+            if (!alive) return
+            const items = Array.isArray(data && data.items) ? data.items : []
+            const hit = items.find((x) => x.model === item.model && (!x.provider || x.provider === item.provider)) ||
+              items.find((x) => x.model === item.model)
+            if (!hit) { setState('missing'); return }
+            setValue({
+              current: hit,
+              contextWindow: Number(hit.contextWindow) || 262144,
+              maxTokens: Number(hit.maxTokens) || 32768,
+            })
+            setState('ready')
+          })
+          .catch(() => { if (alive) setState('error') })
+        return () => { alive = false }
+      }, [item.model, item.provider])
+
+      const save = async () => {
+        if (!value) return
+        setState('saving')
+        setMessage('')
+        try {
+          const res = await fetch(LIMITS_URL, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              model: item.model,
+              contextWindow: Number(value.contextWindow),
+              maxTokens: Number(value.maxTokens),
+            }),
+          })
+          const data = await res.json()
+          if (!data || !data.ok) {
+            setMessage('写入失败：' + ((data && data.reason) || '未知原因'))
+            setState('ready')
+            return
+          }
+          setMessage('已写入 ' + ((data.files || []).join('、') || item.model) + '，重启 X6 后生效')
+          setState('ready')
+        } catch (error) {
+          setMessage('写入失败：' + (error && error.message ? error.message : error))
+          setState('ready')
+        }
+      }
+
+      const row = (label, key, min, max, step) => h('div', {
+        style: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px' },
+      },
+        h('span', { style: { width: '48px', color: 'var(--dsw-alias-label-secondary, #9aa4b2)' } }, label),
+        h('input', {
+          type: 'range',
+          min,
+          max,
+          step,
+          value: value[key],
+          onChange: (event) => {
+            const next = Number(event.target.value)
+            setValue(Object.assign({}, value, { [key]: next }))
+          },
+          style: { flex: '1 1 auto', accentColor: '#3ddc84' },
+        }),
+        h('span', { style: { width: '52px', textAlign: 'right' } }, fmtSize(value[key]))
+      )
+
+      if (state === 'loading') return h('div', { style: { fontSize: '12px', padding: '6px 0' } }, '读取配置中…')
+      if (state === 'error') return h('div', { style: { fontSize: '12px', padding: '6px 0' } }, '读取失败，收起后重开再试')
+      if (state === 'missing') return h('div', { style: { fontSize: '12px', padding: '6px 0' } }, '配置里没有找到 ' + item.model + ' 的 contextWindow / maxTokens 行')
+
+      return h('div', {
+        style: {
+          marginTop: '6px', padding: '8px 10px', borderRadius: '8px',
+          background: 'rgba(127,127,127,0.06)',
+          display: 'flex', flexDirection: 'column', gap: '6px',
+        },
+      },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px' } },
+          h('span', { style: { fontWeight: 600 } }, item.model),
+          h('span', { style: { color: 'var(--dsw-alias-label-tertiary, #7d8797)' } }, '上下文 / 输出上限'),
+          h('span', { style: { flex: '1 1 auto' } }),
+          h('button', { type: 'button', onClick: onClose, style: btnStyle }, '收起')
+        ),
+        row('上下文', 'contextWindow', 65536, 1048576, 65536),
+        row('输出', 'maxTokens', 8192, 131072, 8192),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', fontSize: '12px' } },
+          h('button', {
+            type: 'button',
+            disabled: state === 'saving',
+            onClick: save,
+            style: Object.assign({}, btnStyle, { opacity: state === 'saving' ? 0.55 : 1 }),
+          }, state === 'saving' ? '保存中…' : '保存'),
+          h('span', { style: { color: '#ffc107' } }, message)
+        )
+      )
+    }
+
     function ModelHealthDock() {
       const snap = useStore()
       const [open, setOpen] = React.useState(false)
       const [busy, setBusy] = React.useState(false)
+      const [pick, setPick] = React.useState(null)
 
       // 磁盘上还没有体检结果时也要出现在界面上，先如实显示「未检测」
       const snapshotItems = mergedItems(snap)
@@ -304,11 +433,17 @@ window.__ModuleLoader__.load({
       }, groups.map(([providerName, items]) =>
         h('div', { key: providerName, style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
           h('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary, #7d8797)' } }, providerName),
-          h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px' } }, items.map(chip))
+          h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px' } }, items.map((item) => chip(item, setPick)))
         )
       ))
 
-      return h('div', { style: { padding: '0 2px 4px' } }, head, body)
+      return h('div', { style: { padding: '0 2px 4px' } }, head, body,
+        pick ? h(LimitEditor, {
+          key: String(pick.provider) + '|' + String(pick.model),
+          item: pick,
+          onClose: () => setPick(null),
+        }) : null
+      )
     }
 
     return {

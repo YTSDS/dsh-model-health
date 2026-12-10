@@ -1,11 +1,18 @@
-// dsh-model-health - host half
+// dsh-model-health — 模型体检插件（host 半边）
 //
-// 1. 读 DSH_HOME 下每个 profile 的 cordis.patch.yml，找出 providers 段里已配好的
-//    provider（小米 MiMo / 美团 LongCat / 火山方舟 ...）与 apiKeyEnv；
-// 2. 从 .credentials.yaml 的 refs 取密钥，逐个模型发一次 max_tokens:1 的探测；
-// 3. 账号池模型（trae / CodeArts / AStudio / xdpool）通过 ctx.llm 适配器探测；
-// 4. 把状态文字（正常 1.2s / 限流 / 未开通 ...）写回配置模型的 name 字段；
-// 5. 提供 HTTP 入口 report / state / refresh。
+// 做的事：
+//   1. 读本机 DSH_HOME 下每个 profile 的 cordis.patch.yml，找出 llm-pi-ai 里
+//      已经配好的 provider（小米 MiMo / 美团 LongCat / 火山方舟 …）与它们的 apiKeyEnv；
+//   2. 从 .credentials.yaml 的 refs 里取对应密钥，逐个模型发一次 max_tokens:1 的
+//      chat/completions 探测，记录是否可用与首字延迟；
+//   3. 把 🟢 1.2s / 🟡 限流 / 🔴 未开通 这类标记写回该模型的 name 字段 ——
+//      配置有 HMR 监听，写回后模型下拉框里会直接带颜色和延迟；
+//   4. 提供 HTTP 入口：GET  /api/dsh-model-health/report   彩色报告页
+//                       GET  /api/dsh-model-health/state    最近一次结果的 JSON
+//                       POST /api/dsh-model-health/refresh  立即重测
+//
+// 安全线：只接受本机回环请求；写回只改 name 那一行，且文件名必须落在
+// $DSH_HOME/profiles/*/cordis.patch.yml 之内。
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -13,12 +20,15 @@ import path from 'node:path'
 export const name = 'dsh-model-health'
 export const inject = ['webServer']
 
-const MARK = '(?:[\uD83D\uDFE2|\uD83D\uDFE1|\uD83D\uDFE0|\u26AA|\uD83D\uDD34|\u26D4])'
+const MARK = '(?:🟢|🟡|🟠|⚪|🔴|⛔)'
 const REPORT_ROUTE = '/api/dsh-model-health/report'
+const LIMITS_ROUTE = '/api/dsh-model-health/limits'
 const STATE_ROUTE = '/api/dsh-model-health/state'
 const REFRESH_ROUTE = '/api/dsh-model-health/refresh'
 const CONCURRENCY = 4
 const TIMEOUT_MS = 45000
+// 走 ctx.llm 适配器探测（账号池 trae / CodeArts / AStudio 等）时的参数：
+// 单模型上限短一些，并发压低，避免一串账号池模型把聊天通道挤住。
 const ADAPTER_TIMEOUT_MS = Number(process.env.MODEL_HEALTH_ADAPTER_TIMEOUT_MS || 20000) || 20000
 const ADAPTER_CONCURRENCY = 3
 const ADAPTER_MAX = Number(process.env.MODEL_HEALTH_ADAPTER_MAX || 80) || 80
@@ -28,6 +38,20 @@ function dshHome() {
   return env || path.join(os.homedir(), '.dsh')
 }
 
+/** 读 $DSH_HOME/cache/model-health/last.json 里的上一次快照；没有就返回 null。 */
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0
+    const chunks = []
+    req.on('data', (chunk) => {
+      size += chunk.length
+      if (size > 4096) { reject(new Error('body too large')); req.destroy(); return }
+      chunks.push(chunk)
+    })
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    req.on('error', reject)
+  })
+}
 function readCachedSnapshot() {
   try {
     return JSON.parse(fs.readFileSync(path.join(dshHome(), 'cache', 'model-health', 'last.json'), 'utf8'))
@@ -44,6 +68,7 @@ function unquote(value) {
   return text
 }
 
+/** 只认 providers: 这一段；providers 下两级是 provider 名，再下是字段与模型列表。 */
 function parseProviders(text) {
   const lines = text.split(/\r?\n/)
   let base = -1
@@ -97,6 +122,7 @@ function parseProviders(text) {
       }
     }
   }
+  // 内置目录已覆盖的 provider 可以不写 baseURL，这里补已知端点
   const KNOWN = { xiaomi: 'https://api.xiaomimimo.com/v1' }
   for (const provider of providers) {
     if (!provider.baseURL && KNOWN[provider.id]) provider.baseURL = KNOWN[provider.id]
@@ -104,6 +130,7 @@ function parseProviders(text) {
   return providers.filter((p) => p.apiKeyEnv && p.baseURL && p.models.length > 0)
 }
 
+/** refs 段是一行一个 ref（两空格缩进），这里只读这一段。 */
 function readRefs(home) {
   const file = path.join(home, '.credentials.yaml')
   const refs = Object.create(null)
@@ -118,6 +145,7 @@ function readRefs(home) {
   return refs
 }
 
+// 判定表：先看 HTTP 状态码，再按错误文案细分。顺序即优先级。
 const VERDICTS = {
   ok: { status: '正常', color: 'green', badge: '正常' },
   limited: { status: '限流', color: 'yellow', badge: '限流' },
@@ -171,6 +199,7 @@ async function probe(provider, model, key) {
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
   try {
     let result = await callOnce(url, model.id, key, controller.signal)
+    // 429 先退避重试一次，避免并发探测被误判成限流
     if (result.status === 429) {
       await new Promise((resolve) => setTimeout(resolve, 1500))
       result = await callOnce(url, model.id, key, controller.signal)
@@ -197,10 +226,12 @@ async function probe(provider, model, key) {
   }
 }
 
+/** 适配器抛回来的失败码 → 状态。先看 code，再让 message 走文案判定。 */
 function verdictFromFailure(code, message) {
   const codeText = String(code || '')
   const text = codeText + ' ' + String(message || '')
   if (/MISSING_CREDENTIAL|NO_CREDENTIAL|无密钥/i.test(text)) return VERDICTS.keyless
+  // 账号池常见回包：model_error + pricingUrl，表示该模型要付费套餐才给用
   if (/model_error|pricingUrl|model.?not.?available/i.test(text)) return VERDICTS.notopen
   if (/FORBIDDEN|BANNED|SUSPEND|封禁|封号|risk.?control/i.test(text)) return VERDICTS.banned
   if (/ACCOUNT_QUOTA|QUOTA|BALANCE|CREDIT|BUDGET|insufficient|额度|积分|余额/i.test(text)) {
@@ -209,14 +240,17 @@ function verdictFromFailure(code, message) {
   }
   if (/RATE_LIMIT|TOO_MANY|THROTTL/i.test(codeText)) return VERDICTS.limited
   if (/AUTH|CREDENTIAL|UNAUTHOR|SESSION|INVALID_CREDENTIAL/i.test(codeText)) return VERDICTS.auth
+  // 账号池的刷新令牌被判定“已用过 / 失效”，本质是登录态坏了，归到密钥失效
   if (/refresh.?token|token request failed|STS5\./i.test(text)) return VERDICTS.auth
   if (/NOT_FOUND|NO_ADAPTER|UNKNOWN_MODEL|UNSUPPORTED_MODEL/i.test(codeText)) return VERDICTS.missing
   if (/ABORT|TIMEOUT|超时/i.test(text)) return VERDICTS.timeout
   return classify(message, 0)
 }
 
-// 通过 ctx.llm 的适配器发一次最小请求（maxTokens:1）。
-// 登录态、令牌刷新、端点选择全由对应适配器负责，插件不用碰 cookie 和 STS。
+/**
+ * 通过 ctx.llm 的适配器发一次最小请求（maxTokens:1）。
+ * 好处是登录态、令牌刷新、端点选择全由对应适配器负责，插件不用碰 cookie 和 STS。
+ */
 async function probeAdapter(llm, providerId, modelId) {
   const started = Date.now()
   const controller = new AbortController()
@@ -254,6 +288,7 @@ async function probeAdapter(llm, providerId, modelId) {
       return { ...verdict, ms, httpStatus: 0, detail: (code ? code + ' · ' : '') + message.replace(/\s+/g, ' ').slice(0, 150) }
     }
     if (!finished) {
+      // 一个数据块都没回，通常意味着这个模型在当前账号下根本取不到
       if (!sawContent) return { ...VERDICTS.missing, ms, httpStatus: 0, detail: '适配器没有返回任何数据块' }
       return { ...VERDICTS.error, ms, httpStatus: 0, detail: '没有收到结束帧（连接被中断或超时）' }
     }
@@ -275,7 +310,7 @@ async function probeAdapter(llm, providerId, modelId) {
   }
 }
 
-// 列出所有已注册适配器的 provider 与模型（含账号池、内置目录）。
+/** 列出所有已注册适配器的 provider 与模型（含账号池、内置目录）。 */
 async function collectAdapterTargets(llm) {
   const targets = []
   let providers = []
@@ -291,7 +326,7 @@ async function collectAdapterTargets(llm) {
     }
     for (const model of models || []) {
       const mid = String((model && model.id) || '')
-      // 账号池目录里会混着 0 / 9 这类占位编号，不是模型，探它只会得到假的异常
+      // 账号池目录里会混着 "0" / "9" 这类占位编号，不是模型，探它只会得到假的异常
       if (!mid || /^\d+$/.test(mid)) continue
       targets.push({ provider: pid, providerName, model: mid, name: String(model.name || mid) })
     }
@@ -303,14 +338,15 @@ function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-// 名字尾部可能是旧 emoji 标记，也可能是纯文字状态（含延迟），都要先剥掉再写新的。
+/** 名字尾部可能是旧 emoji 标记，也可能是纯文字状态（含延迟），都要先剥掉再写新的。 */
 const STATUS_TAIL = new RegExp(
   '(?:\\s*' + MARK + '[^\\r\\n]*' + '|' +
-  '\\s*(?:正常(?:\\s*\\d+(?:\\.\\d+)?\\s*s)?|限流|额度不足|积分不足|余额不足|Token\\s*不足|未开通|无密钥|不可用|密钥失效|封禁|超时|异常|未检测)\\s*)$'
+  '\\s*(?:正常(?:\s*\d+(?:\\.\\d+)?\\s*s)?|限流|额度不足|积分不足|余额不足|Token\\s*不足|未开通|无密钥|不可用|密钥失效|封禁|超时|异常|未检测)\\s*)$'
 )
 
 function baseModelName(name, modelId) {
   let base = String(name || '').trim()
+  // 可能叠了多层（旧版插件 + 新版插件都写过），循环剥到干净为止
   for (let i = 0; i < 6; i += 1) {
     const next = base.replace(STATUS_TAIL, '').trim()
     if (next === base) break
@@ -319,7 +355,7 @@ function baseModelName(name, modelId) {
   return base || modelId
 }
 
-// 把 badge 写回 name 行；只替换 name 那一行，其余原样保留。
+/** 把 badge 写回 name 行；只替换 name 那一行，其余原样保留。 */
 function rewriteNames(text, badges) {
   let changed = 0
   let output = text
@@ -337,6 +373,111 @@ function rewriteNames(text, badges) {
   return { text: output, changed }
 }
 
+// ---- 上下文 / 输出上限：扫描与改写 ----
+// 每个模型块形如
+//   - id: qwen3.7-flash
+//     name: Qwen3.7 Flash 正常 5.1s
+//     contextWindow: 262144
+//     maxTokens: 32768
+// 这里只认这两个键，其余行原样不动。
+function scanLimits(text) {
+  const lines = String(text).split('\n')
+  const stack = []
+  const models = []
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i]
+    if (!raw.trim()) continue
+    const indent = raw.match(/^ */)[0].length
+    const body = raw.trim()
+    while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop()
+    const kv = body.match(/^([A-Za-z0-9_.\-/]+):\s*$/)
+    if (kv) { stack.push({ indent, key: kv[1] }); continue }
+    const idm = body.match(/^-\s+id:\s*(.+)$/)
+    if (!idm) continue
+    let provider = ''
+    for (let s = stack.length - 1; s >= 0; s -= 1) {
+      const key = stack[s].key
+      if (key !== 'models' && key !== 'providers' && key !== 'config' && key !== 'lines') { provider = key; break }
+    }
+    const item = {
+      provider,
+      model: unquote(idm[1]).trim(),
+      contextWindow: null,
+      maxTokens: null,
+      cwLine: -1,
+      mtLine: -1
+    }
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const l = lines[j]
+      if (!l.trim()) continue
+      const li = l.match(/^ */)[0].length
+      if (li < indent) break
+      if (li === indent && /^-\s+/.test(l.trim())) break
+      const cw = l.match(/^ *contextWindow:\s*(\d+)/)
+      if (cw) { item.contextWindow = Number(cw[1]); item.cwLine = j; continue }
+      const mt = l.match(/^ *maxTokens:\s*(\d+)/)
+      if (mt) { item.maxTokens = Number(mt[1]); item.mtLine = j }
+    }
+    models.push(item)
+  }
+  return models
+}
+
+function readLimits(home) {
+  const out = []
+  for (const target of profileTargets(home)) {
+    let text = ''
+    try { text = fs.readFileSync(target.file, 'utf8') } catch { continue }
+    for (const item of scanLimits(text)) {
+      if (!item.contextWindow && !item.maxTokens) continue
+      out.push({
+        profile: target.profile,
+        provider: item.provider,
+        model: item.model,
+        contextWindow: item.contextWindow,
+        maxTokens: item.maxTokens
+      })
+    }
+  }
+  return out
+}
+
+function writeLimits(home, body) {
+  const model = String(body.model || '').trim()
+  const cw = Number(body.contextWindow) || 0
+  const mt = Number(body.maxTokens) || 0
+  if (!model) return { changed: 0, files: [], reason: 'model 必填' }
+  if (cw < 1024 || cw > 2000000) return { changed: 0, files: [], reason: 'contextWindow 超出范围' }
+  if (mt < 1024 || mt > 1048576) return { changed: 0, files: [], reason: 'maxTokens 超出范围' }
+  const files = []
+  let changed = 0
+  for (const target of profileTargets(home)) {
+    let text = ''
+    try { text = fs.readFileSync(target.file, 'utf8') } catch { continue }
+    const lines = text.split('\n')
+    let touched = 0
+    const found = scanLimits(text).filter((m) => m.model === model)
+    try { fs.appendFileSync(path.join(home, 'cache', 'limits.log'), JSON.stringify({ file: target.file, model, home, found: found.map((m) => ({ model: m.model, cw: m.contextWindow, cwLine: m.cwLine, mt: m.maxTokens, mtLine: m.mtLine })) }) + '\n') } catch { /* 日志失败不影响写入 */ }
+    for (const item of found) {
+      if (item.cwLine >= 0 && cw && item.contextWindow !== cw) {
+        lines[item.cwLine] = lines[item.cwLine].replace(/contextWindow:\s*\d+/, 'contextWindow: ' + cw)
+        touched += 1
+      }
+      if (item.mtLine >= 0 && mt && item.maxTokens !== mt) {
+        lines[item.mtLine] = lines[item.mtLine].replace(/maxTokens:\s*\d+/, 'maxTokens: ' + mt)
+        touched += 1
+      }
+    }
+    if (!touched) continue
+    try {
+      if (!fs.existsSync(target.file + '.bak-limits')) fs.copyFileSync(target.file, target.file + '.bak-limits')
+      fs.writeFileSync(target.file, lines.join('\n'), 'utf8')
+      files.push(target.profile)
+      changed += touched
+    } catch { /* 单个 profile 写失败不影响其他 */ }
+  }
+  return { changed, files, reason: '' }
+}
 function profileTargets(home) {
   const profilesDir = path.join(home, 'profiles')
   const targets = []
@@ -395,7 +536,8 @@ async function runHealth({ write, llm }) {
     results.push(...settled)
   }
 
-  // 适配器侧：账号池（trae / CodeArts / AStudio ...）与内置目录的模型。
+  // 适配器侧：账号池（trae / CodeArts / AStudio …）与内置目录的模型。
+  // 走 ctx.llm，登录态与令牌刷新由各适配器自己负责，插件只发 maxTokens:1 的最小请求。
   const adapterInfo = { enabled: Boolean(llm), providers: [], catalogErrors: [], probed: 0, skipped: 0 }
   if (llm) {
     const covered = new Set(results.map((item) => String(item.provider) + '|' + String(item.model)))
@@ -587,6 +729,38 @@ export function apply(ctx) {
         res.end(body)
       }
     }), 'dsh-model-health: route ' + REFRESH_ROUTE)
+
+    // 上限读写：GET 返回各 profile 里模型的 contextWindow / maxTokens，
+    // POST 按 model 改这两个数值（只改这两行，name 与其余配置不动）。
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: LIMITS_ROUTE,
+      handler: async (req, res) => {
+        const remote = (req.socket && req.socket.remoteAddress) || ''
+        if (!(remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1')) {
+          res.writeHead(403); res.end('forbidden'); return
+        }
+        let payload = null
+        if (req.method === 'POST') {
+          try {
+            payload = JSON.parse(await readJsonBody(req))
+          } catch {
+            res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
+            res.end(JSON.stringify({ ok: false, error: 'bad json' }))
+            return
+          }
+          const result = writeLimits(dshHome(), payload || {})
+          const body = Buffer.from(JSON.stringify({ ok: result.changed > 0, ...result, restart: true }), 'utf8')
+          res.writeHead(result.reason ? 400 : 200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'content-length': String(body.length) })
+          res.end(body)
+          return
+        }
+        const items = readLimits(dshHome())
+        const body = Buffer.from(JSON.stringify({ items, home: dshHome() }), 'utf8')
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'content-length': String(body.length) })
+        res.end(body)
+      }
+    }), 'dsh-model-health: route ' + LIMITS_ROUTE)
   })
 
   // 启动后自动跑一次（默认开启）：只在最近 2 小时内没体检过时才动手，
@@ -642,3 +816,4 @@ export function apply(ctx) {
 }
 // 便于离线自测（不影响加载）
 export { runHealth, parseProviders, renderReport, classify, rewriteNames }
+
